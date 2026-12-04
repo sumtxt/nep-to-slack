@@ -18,7 +18,7 @@ on:
       openrouter_model:
         description: "OpenRouter model for classification"
         required: false
-        default: "openai/gpt-4o-mini"
+        default: "openai/gpt-6-luna-decisions"
   schedule:
     - cron: "55 7 * * *"
 
@@ -39,7 +39,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install requests beautifulsoup4 openai
+        run: pip install requests beautifulsoup4 "openrouter~=1.3.77"
 
       - name: Fetch and post papers
         env:
@@ -49,7 +49,7 @@ jobs:
           SKIP_CLASSIFIER: ${{ github.event.inputs.skip_classifier || 'false' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           CLASSIFIER_PROMPT: ${{ vars.CLASSIFIER_PROMPT_ECM }}
-          OPENROUTER_MODEL: ${{ github.event.inputs.openrouter_model || 'openai/gpt-4o-mini' }}
+          OPENROUTER_MODEL: ${{ github.event.inputs.openrouter_model || 'openai/gpt-6-luna-decisions' }}
         run: python main.py
 
       - name: Commit memory file

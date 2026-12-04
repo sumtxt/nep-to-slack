@@ -2,9 +2,11 @@ import os
 import re
 import time
 
+import httpx
 import requests
 from bs4 import BeautifulSoup, Tag
-from openai import OpenAI
+from openrouter import OpenRouter
+from openrouter.errors import NoResponseError, OpenRouterError
 
 RATE_LIMIT_WINDOW_SECONDS = 60
 MEMORY_FILE = "memory/url.txt"
@@ -111,58 +113,97 @@ def post_to_slack(
     print()
 
 
-def classify_paper(paper: dict, prompt: str, api_key: str, model: str = "openai/gpt-4o-mini") -> bool:
-    """Classify a paper using an LLM to check if it matches the research area.
+DEFAULT_MODEL = "openai/gpt-6-luna-decisions"
+QUESTION_NAME = "relevant"
+OPENROUTER_TIMEOUT = 30  # seconds
+RETRYABLE_STATUS = {408, 429}  # besides 5xx; other 4xx won't go away on retry
 
-    Args:
-        paper: Paper dict with title, authors, abstract, etc.
-        prompt: User-defined prompt describing the research area of interest.
-        api_key: OpenRouter API key.
-        model: OpenRouter model to use (default: openai/gpt-4o-mini).
+
+def create_openrouter_client(api_key: str) -> OpenRouter:
+    """Create an OpenRouter client with SDK-level retries disabled (handled in classify_paper)."""
+    return OpenRouter(api_key=api_key, timeout_ms=OPENROUTER_TIMEOUT * 1000, retry_config=None)
+
+
+def _build_question(prompt: str) -> dict:
+    """Wrap the user-defined prompt as a Yes/No "choice" question for the Decisions API."""
+    return {
+        "type": "choice",
+        "instructions": prompt,
+        "criteria": {
+            "Yes": "The paper is relevant to the research area described in the instructions.",
+            "No": "Anything else.",
+        },
+    }
+
+
+def classify_paper(
+    paper: dict,
+    prompt: str,
+    client: OpenRouter,
+    model: str = DEFAULT_MODEL,
+    max_retries: int = 5,
+    backoff_factor: int = 5,
+) -> bool:
+    """Classify a paper with an OpenRouter decision model.
+
+    The paper is sent as ``state`` together with a Yes/No "choice" question built
+    from ``prompt``; the model returns the chosen option rather than generated text.
+    Transient errors (5xx, 408, 429, network) are retried with exponential backoff
+    (5s, 10s, 20s, 40s); other errors are raised.
 
     Returns:
         True if the paper is relevant, False otherwise.
     """
-    client = OpenAI(api_key=api_key, base_url="https://openrouter.ai/api/v1")
+    state = f"Title: {paper['title']}\nAbstract: {paper['abstract']}"
 
-    system_message = prompt
+    for attempt in range(max_retries):
+        try:
+            response = client.alpha.decisions.create(
+                model=model,
+                questions={QUESTION_NAME: _build_question(prompt)},
+                state=state,
+            )
+            answer = response.answers[QUESTION_NAME].choice.strip().lower()
+            if answer not in ("yes", "no"):
+                raise ValueError(f"Unexpected choice: {answer!r}")
+            return answer == "yes"
 
-    user_message = f"""Paper to classify: Title: {paper['title']} Abstract: {paper['abstract']} """
+        except (OpenRouterError, NoResponseError, httpx.TransportError) as e:
+            status = getattr(e, "status_code", None)
+            retryable = status is None or status >= 500 or status in RETRYABLE_STATUS
+            if not retryable or attempt == max_retries - 1:
+                raise
+            wait_time = backoff_factor * (2 ** attempt)
+            print(f"  OpenRouter error ({status or type(e).__name__}), retry {attempt + 1}/{max_retries} in {wait_time}s...")
+            time.sleep(wait_time)
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_message},
-            {"role": "user", "content": user_message},
-        ],
-        temperature=0,
-    )
-
-    answer = response.choices[0].message.content.strip().upper()
-    return answer == "YES"
+    raise RuntimeError("unreachable")
 
 
 def classify_papers(
     papers: list[dict],
     prompt: str,
     api_key: str,
-    model: str = "openai/gpt-4o-mini",
+    model: str = DEFAULT_MODEL,
 ) -> list[dict]:
-    """Filter papers based on LLM classification.
+    """Filter papers based on decision-model classification.
+
+    Papers whose classification fails are kept (fail open).
 
     Args:
         papers: List of paper dicts.
         prompt: User-defined prompt describing the research area of interest.
         api_key: OpenRouter API key.
-        model: OpenRouter model to use.
+        model: OpenRouter decision model to use.
 
     Returns:
         List of papers that match the research area.
     """
+    client = create_openrouter_client(api_key)
     relevant = []
     for paper in papers:
         try:
-            if classify_paper(paper, prompt, api_key, model):
+            if classify_paper(paper, prompt, client, model):
                 relevant.append(paper)
                 print(f"  [RELEVANT] {paper['title'][:60]}...")
             else:
